@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DOCSCANNER_UY | Sistema Fiscal CFE</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    *{box-sizing:border-box}
+    ::-webkit-scrollbar{width:5px;height:5px}
+    ::-webkit-scrollbar-track{background:#0f172a}
+    ::-webkit-scrollbar-thumb{background:#334155;border-radius:3px}
+    ::-webkit-scrollbar-thumb:hover{background:#475569}
+    .fade-in{animation:fadeIn .25s ease}
+    @keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+  </style>
+</head>
+<body class="bg-slate-950 text-white">
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useRef, useCallback, useEffect, useMemo } = React;
+
+/* ── Persistencia ── */
+const DB_KEY = "receipts_uy_v4", KEY_KEY = "docscanner_api_key";
+const loadDB  = () => { try { return JSON.parse(localStorage.getItem(DB_KEY)||"[]"); } catch { return []; } };
+const saveDB  = d  => { try { localStorage.setItem(DB_KEY, JSON.stringify(d)); } catch {} };
+const loadKey = () => { try { return localStorage.getItem(KEY_KEY)||""; } catch { return ""; } };
+const saveKey = k  => { try { localStorage.setItem(KEY_KEY, k); } catch {} };
+
+const STATUS = { IDLE:"idle", LOADING:"loading", DONE:"done", ERROR:"error" };
+
+/* ── Tipos de documento ── */
+const TIPOS = {
+  "Factura":          { icon:"🧾", color:"#3b82f6", badge:"bg-blue-500/15 text-blue-300 border-blue-500/30" },
+  "Ticket":           { icon:"🏷️", color:"#06b6d4", badge:"bg-cyan-500/15 text-cyan-300 border-cyan-500/30" },
+  "Recibo":           { icon:"✅", color:"#22c55e", badge:"bg-green-500/15 text-green-300 border-green-500/30" },
+  "Nota de Crédito":  { icon:"↩️", color:"#f59e0b", badge:"bg-amber-500/15 text-amber-300 border-amber-500/30" },
+  "Nota de Débito":   { icon:"↗️", color:"#f97316", badge:"bg-orange-500/15 text-orange-300 border-orange-500/30" },
+  "Resguardo":        { icon:"🔒", color:"#a855f7", badge:"bg-purple-500/15 text-purple-300 border-purple-500/30" },
+  "Remito":           { icon:"📦", color:"#64748b", badge:"bg-slate-500/15 text-slate-400 border-slate-500/30" },
+  "Desconocido":      { icon:"📄", color:"#475569", badge:"bg-slate-500/15 text-slate-400 border-slate-500/30" },
+};
+const COLORS = ["#3b82f6","#22c55e","#f59e0b","#a855f7","#06b6d4","#f97316","#ec4899","#84cc16"];
+
+/* ── Prompt enriquecido DGI Uruguay ── */
+const PROMPT = `You are a fiscal document specialist for Uruguay (DGI). Analyze this image and extract data.
+
+RULES: Return ONLY a valid JSON object. No markdown, no code blocks, no extra text.
+Set null for missing fields. Never invent data. Numbers without symbols (e.g. 1500.50).
+Dates: YYYY-MM-DD. RUT format: XX.XXX.XXX/X. CAE: 10 digits. IVA rates: 22% basic, 10% food/medicine.
+
+SCHEMA (fill every field, null if not found):
+{
+  "tipo_documento":"Factura|Ticket|Recibo|Nota de Crédito|Nota de Débito|Resguardo|Remito|Desconocido",
+  "tipo_cfe":"e-Factura|e-Ticket|e-Nota de Crédito e-Factura|e-Nota de Débito e-Factura|e-Nota de Crédito e-Ticket|e-Nota de Débito e-Ticket|e-Factura de Exportación|e-Resguardo|e-Remito|Factura Papel|Ticket Papel|Desconocido",
+  "comercio":null,"rut_emisor":null,"giro_emisor":null,"domicilio_emisor":null,
+  "departamento_emisor":null,"telefono_emisor":null,
+  "serie_documento":null,"numero_documento":null,"cae":null,"cae_vencimiento":null,"fecha":null,
+  "monto_total":0,"moneda":"UYU",
+  "condicion_pago":"Contado|Crédito|Otro","medio_pago":"Efectivo|Tarjeta de Débito|Tarjeta de Crédito|Transferencia Bancaria|Cheque|Mercado Pago|RedPagos|Otro",
+  "fecha_vencimiento_pago":null,"descuento_global":null,
+  "monto_neto":null,"iva_incluido":true,"monto_iva":null,"tasa_iva":null,
+  "subtotal_gravado_22":null,"iva_22":null,
+  "subtotal_gravado_10":null,"iva_10":null,"subtotal_exento":null,
+  "nombre_receptor":null,"rut_receptor":null,"domicilio_receptor":null,
+  "tipo_retencion":null,"monto_retenido":null,
+  "factura_referencia":null,"motivo":null,
+  "items":[{"descripcion":"","cantidad":1,"unidad_medida":null,"precio_unitario":0,"tasa_iva_item":null,"indicador_facturacion":null,"total":0}],
+  "numero_caja":null,"qr_detectado":false,"es_documento_electronico":false,
+  "ambiente":null,"addenda":null,"leyenda_fiscal":null,
+  "categoria":"Alimentación|Bebidas|Farmacia y Salud|Tecnología|Indumentaria|Hogar|Construcción|Combustible|Servicios Básicos|Telecomunicaciones|Servicios Profesionales|Educación|Restaurantes|Turismo|Supermercados|Automotriz|Otro",
+  "confianza":"alta|media|baja"
+}`;
+
+/* ── Helpers ── */
+function resizeToJpeg(file, maxPx=1280, quality=0.88) {
+  return new Promise((res, rej) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      let {width:w, height:h} = img;
+      if (w>maxPx||h>maxPx) { if(w>=h){h=Math.round(h*maxPx/w);w=maxPx;}else{w=Math.round(w*maxPx/h);h=maxPx;} }
+      const c = document.createElement("canvas"); c.width=w; c.height=h;
+      c.getContext("2d").drawImage(img,0,0,w,h);
+      res(c.toDataURL("image/jpeg",quality).split(",")[1]);
+    };
+    img.onerror=rej; img.src=url;
+  });
+}
+const fmtM = (n, cur="UYU") => n!=null ? new Intl.NumberFormat("es-UY",{style:"currency",currency:cur,maximumFractionDigits:0}).format(n) : null;
+const fmtMd = (n, cur="UYU") => n!=null ? new Intl.NumberFormat("es-UY",{style:"currency",currency:cur}).format(n) : null;
+
+/* ── SVG Charts ── */
+function DonutChart({ data, size=104 }) {
+  const r=36, cx=50, cy=50, circ=2*Math.PI*r;
+  const total = data.reduce((s,d)=>s+d.value,0)||1;
+  let cum=0;
+  const segs = data.filter(d=>d.value>0).map((d,i)=>{
+    const len=(d.value/total)*circ, off=cum; cum+=len;
+    return {...d, len, off, color:d.color||COLORS[i%COLORS.length]};
+  });
+  return (
+    <svg width={size} height={size} viewBox="0 0 100 100">
+      <circle cx={cx} cy={cy} r={r} fill="none" stroke="#1e293b" strokeWidth="16"/>
+      {segs.map((s,i)=>(
+        <circle key={i} cx={cx} cy={cy} r={r} fill="none"
+          stroke={s.color} strokeWidth="16"
+          strokeDasharray={`${s.len} ${circ-s.len}`}
+          strokeDashoffset={-s.off}
+          transform="rotate(-90 50 50)"
+          style={{transition:"stroke-dasharray .4s ease"}}
+        />
+      ))}
+      <text x="50" y="47" textAnchor="middle" fill="#e2e8f0" fontSize="15" fontWeight="bold">{total}</text>
+      <text x="50" y="58" textAnchor="middle" fill="#475569" fontSize="7">docs</text>
+    </svg>
+  );
+}
+
+function HBars({ data }) {
+  const max = Math.max(...data.map(d=>d.value))||1;
+  return (
+    <svg viewBox={`0 0 280 ${data.length*26}`} width="100%" style={{height:data.length*26}}>
+      {data.map((d,i)=>{
+        const w=(d.value/max)*155, y=i*26;
+        return (
+          <g key={i}>
+            <text x="0" y={y+14} fill="#94a3b8" fontSize="9" dominantBaseline="middle">{(d.label||"").substring(0,15)}</text>
+            <rect x="112" y={y+4} width={w} height="16" fill={d.color||COLORS[i%COLORS.length]} rx="3" opacity=".85"/>
+            <text x={112+w+4} y={y+14} fill="#cbd5e1" fontSize="8" dominantBaseline="middle">{d.fmt}</text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function MonthBars({ data }) {
+  if (!data.length) return null;
+  const max=Math.max(...data.map(d=>d.v))||1, W=300, H=68;
+  const bw=Math.max(2,Math.floor(W/data.length)-4);
+  return (
+    <svg viewBox={`0 0 ${W} ${H+18}`} width="100%" preserveAspectRatio="xMidYMid meet">
+      {data.map((d,i)=>{
+        const bh=Math.max(2,(d.v/max)*H), x=i*(bw+4)+2, y=H-bh;
+        return (
+          <g key={d.m}>
+            <rect x={x} y={y} width={bw} height={bh} fill={i===data.length-1?"#3b82f6":"#1d4ed8"} rx="2" opacity={i===data.length-1?1:.75}/>
+            <text x={x+bw/2} y={H+13} fill="#475569" fontSize="7.5" textAnchor="middle">{d.m.substring(5)}</text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+/* ── Atoms ── */
+function Field({label,value,mono=false}) {
+  if (value==null||value==="") return null;
+  return (
+    <div>
+      <p className="text-[10px] text-slate-500 uppercase tracking-wider mb-0.5">{label}</p>
+      <p className={`text-sm text-slate-200 break-words ${mono?"font-mono text-xs":""}`}>{String(value)}</p>
+    </div>
+  );
+}
+function Sec({children}) {
+  return <p className="text-[10px] text-slate-500 uppercase tracking-wider font-semibold mt-4 mb-2 pb-1 border-b border-slate-800/80">{children}</p>;
+}
+function Badge({tipo}) {
+  const c=TIPOS[tipo]||TIPOS["Desconocido"];
+  return <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border ${c.badge}`}>{c.icon} {tipo}</span>;
+}
+function ConfBadge({v}) {
+  const m={alta:{cls:"bg-emerald-500/10 text-emerald-400 border-emerald-500/20",lbl:"✓ Alta"},media:{cls:"bg-yellow-500/10 text-yellow-400 border-yellow-500/20",lbl:"~ Media"},baja:{cls:"bg-red-500/10 text-red-400 border-red-500/20",lbl:"! Baja"}};
+  const {cls,lbl}=m[v]||m.baja;
+  return <span className={`text-xs px-2 py-0.5 rounded-full border ${cls}`}>{lbl}</span>;
+}
+function KpiCard({icon,label,value,sub,accent="blue"}) {
+  const a={blue:"text-blue-400 bg-blue-500/10",green:"text-green-400 bg-green-500/10",purple:"text-purple-400 bg-purple-500/10",amber:"text-amber-400 bg-amber-500/10"};
+  return (
+    <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5 flex items-center gap-3">
+      <div className={`w-9 h-9 rounded-xl flex items-center justify-center text-base shrink-0 ${a[accent]}`}>{icon}</div>
+      <div className="min-w-0">
+        <p className="text-[11px] text-slate-500 mb-0.5">{label}</p>
+        <p className="text-base font-bold text-white leading-tight truncate">{value}</p>
+        {sub && <p className="text-[11px] text-slate-600 mt-0.5">{sub}</p>}
+      </div>
+    </div>
+  );
+}
+
+/* ── RecordCard ── */
+function RecordCard({rec, onDelete}) {
+  const [open,setOpen]=useState(false);
+  const f=n=>fmtMd(n,rec.moneda||"UYU");
+  const copy=()=>navigator.clipboard?.writeText(JSON.stringify(rec,null,2)).catch(()=>{});
+  return (
+    <div className="bg-slate-900 border border-slate-800 rounded-xl hover:border-slate-700 transition-colors overflow-hidden">
+      <div className="p-3.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
+              <Badge tipo={rec.tipo_documento}/>
+              {rec.tipo_cfe && rec.tipo_cfe!==rec.tipo_documento &&
+                <span className="text-[10px] text-slate-500 bg-slate-800 px-1.5 py-0.5 rounded">{rec.tipo_cfe}</span>}
+              {rec.confianza && <ConfBadge v={rec.confianza}/>}
+              {rec.es_documento_electronico &&
+                <span className="text-[10px] bg-blue-950 text-blue-400 border border-blue-800/40 px-1.5 py-0.5 rounded">⚡ CFE</span>}
+              {rec.ambiente==="Testing" &&
+                <span className="text-[10px] bg-red-950 text-red-400 border border-red-800/40 px-1.5 py-0.5 rounded">⚠ TEST</span>}
+              {rec.qr_detectado &&
+                <span className="text-[10px] bg-slate-800 text-slate-400 border border-slate-700 px-1.5 py-0.5 rounded">▦ QR</span>}
+            </div>
+            <p className="font-semibold text-white truncate text-sm">{rec.comercio||"Emisor desconocido"}</p>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {rec.fecha||"Sin fecha"}
+              {rec.numero_documento ? ` · #${rec.serie_documento||""}${rec.numero_documento}` : ""}
+              {rec.categoria ? ` · ${rec.categoria}` : ""}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 shrink-0 mt-0.5">
+            {rec.monto_total!=null && <span className="text-sm font-bold text-white whitespace-nowrap">{f(rec.monto_total)}</span>}
+            <button onClick={copy} title="Copiar JSON" className="text-slate-600 hover:text-blue-400 p-1.5 rounded hover:bg-slate-800 transition-colors text-xs">⎘</button>
+            <button onClick={()=>setOpen(o=>!o)} className="text-slate-500 hover:text-white p-1.5 rounded hover:bg-slate-800 transition-colors text-xs">{open?"▲":"▼"}</button>
+            <button onClick={()=>onDelete(rec.id)} className="text-slate-600 hover:text-red-400 p-1.5 rounded hover:bg-slate-800 transition-colors text-xs">✕</button>
+          </div>
+        </div>
+      </div>
+
+      {open && (
+        <div className="px-3.5 pb-4 border-t border-slate-800 fade-in">
+          {/* A: Identificación */}
+          <Sec>Identificación del documento</Sec>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <Field label="Serie" value={rec.serie_documento}/>
+            <Field label="Número" value={rec.numero_documento} mono/>
+            <Field label="CAE" value={rec.cae} mono/>
+            <Field label="Vencimiento CAE" value={rec.cae_vencimiento}/>
+            <Field label="Fecha emisión" value={rec.fecha}/>
+            <Field label="Tipo CFE" value={rec.tipo_cfe}/>
+          </div>
+
+          {/* B: Emisor */}
+          {(rec.rut_emisor||rec.giro_emisor||rec.domicilio_emisor) && <>
+            <Sec>Emisor</Sec>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <Field label="RUT" value={rec.rut_emisor} mono/>
+              <Field label="Giro / Actividad" value={rec.giro_emisor}/>
+              <Field label="Domicilio" value={rec.domicilio_emisor}/>
+              <Field label="Departamento" value={rec.departamento_emisor}/>
+              <Field label="Teléfono" value={rec.telefono_emisor}/>
+            </div>
+          </>}
+
+          {/* C: Receptor */}
+          {(rec.nombre_receptor||rec.rut_receptor) && <>
+            <Sec>Receptor</Sec>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <Field label="Nombre / Razón Social" value={rec.nombre_receptor}/>
+              <Field label="RUT" value={rec.rut_receptor} mono/>
+              <Field label="Domicilio" value={rec.domicilio_receptor}/>
+            </div>
+          </>}
+
+          {/* D: Condiciones */}
+          {(rec.condicion_pago||rec.medio_pago||rec.fecha_vencimiento_pago) && <>
+            <Sec>Condiciones comerciales</Sec>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <Field label="Condición de pago" value={rec.condicion_pago}/>
+              <Field label="Medio de pago" value={rec.medio_pago}/>
+              <Field label="Venc. pago" value={rec.fecha_vencimiento_pago}/>
+              <Field label="Moneda" value={rec.moneda}/>
+            </div>
+          </>}
+
+          {/* E: Desglose fiscal */}
+          <Sec>Desglose fiscal</Sec>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            {rec.monto_neto!=null && <Field label="Neto s/IVA" value={f(rec.monto_neto)}/>}
+            {rec.subtotal_gravado_22!=null && <Field label="Gravado 22%" value={f(rec.subtotal_gravado_22)}/>}
+            {rec.iva_22!=null && <Field label="IVA 22%" value={f(rec.iva_22)}/>}
+            {rec.subtotal_gravado_10!=null && <Field label="Gravado 10%" value={f(rec.subtotal_gravado_10)}/>}
+            {rec.iva_10!=null && <Field label="IVA 10%" value={f(rec.iva_10)}/>}
+            {rec.subtotal_exento!=null && <Field label="Exento" value={f(rec.subtotal_exento)}/>}
+            {rec.monto_iva!=null && <Field label="IVA total" value={f(rec.monto_iva)}/>}
+            {rec.descuento_global!=null && <Field label="Descuento" value={f(rec.descuento_global)}/>}
+            {rec.tipo_retencion && <Field label="Tipo retención" value={rec.tipo_retencion}/>}
+            {rec.monto_retenido!=null && <Field label="Monto retenido" value={f(rec.monto_retenido)}/>}
+            <Field label="TOTAL" value={f(rec.monto_total)}/>
+          </div>
+
+          {/* F: Items */}
+          {rec.items && rec.items.length>0 && <>
+            <Sec>Líneas de detalle</Sec>
+            <div className="overflow-x-auto rounded-lg border border-slate-800">
+              <table className="w-full text-xs text-slate-300 min-w-[380px]">
+                <thead className="bg-slate-800/60">
+                  <tr className="text-slate-500">
+                    <th className="py-2 px-3 text-left font-normal">Descripción</th>
+                    <th className="py-2 px-3 text-right font-normal">Cant.</th>
+                    <th className="py-2 px-3 text-right font-normal">P.Unit.</th>
+                    <th className="py-2 px-3 text-right font-normal">IVA%</th>
+                    <th className="py-2 px-3 text-right font-normal">Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rec.items.map((it,i)=>(
+                    <tr key={i} className="border-t border-slate-800 hover:bg-slate-800/30">
+                      <td className="py-1.5 px-3">{it.descripcion}</td>
+                      <td className="py-1.5 px-3 text-right">{it.cantidad}{it.unidad_medida?` ${it.unidad_medida}`:""}</td>
+                      <td className="py-1.5 px-3 text-right">{f(it.precio_unitario)}</td>
+                      <td className="py-1.5 px-3 text-right">{it.tasa_iva_item!=null?`${it.tasa_iva_item}%`:"—"}</td>
+                      <td className="py-1.5 px-3 text-right font-medium">{f(it.total)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>}
+
+          {/* G: Adicional */}
+          {(rec.addenda||rec.leyenda_fiscal||rec.factura_referencia||rec.motivo) && <>
+            <Sec>Información adicional</Sec>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Factura de referencia" value={rec.factura_referencia}/>
+              <Field label="Motivo" value={rec.motivo}/>
+            </div>
+            {rec.leyenda_fiscal && <p className="text-xs text-slate-500 italic mt-2">{rec.leyenda_fiscal}</p>}
+            {rec.addenda && <p className="text-xs text-slate-400 bg-slate-800/50 rounded-lg p-2 mt-2">{rec.addenda}</p>}
+          </>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ── Dashboard ── */
+function Dashboard({records}) {
+  const m = useMemo(()=>{
+    if (!records.length) return null;
+    const totalUYU = records.filter(r=>!r.moneda||r.moneda==="UYU").reduce((s,r)=>s+(r.monto_total||0),0);
+    const totalIVA = records.reduce((s,r)=>s+(r.monto_iva||0),0);
+    const now=new Date(), mes=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}`;
+    const docsMonth=records.filter(r=>r.fecha?.startsWith(mes)).length;
+
+    const byType={};
+    records.forEach(r=>{const t=r.tipo_documento||"Desconocido";byType[t]=(byType[t]||0)+1;});
+    const donut=Object.entries(byType).map(([k,v],i)=>({label:k,value:v,color:TIPOS[k]?.color||COLORS[i%COLORS.length]}));
+
+    const byCom={};
+    records.forEach(r=>{const c=r.comercio||"Desconocido";byCom[c]=(byCom[c]||0)+(r.monto_total||0);});
+    const topCom=Object.entries(byCom).sort((a,b)=>b[1]-a[1]).slice(0,5).map(([k,v],i)=>({label:k,value:v,fmt:fmtM(v),color:COLORS[i%COLORS.length]}));
+
+    const byMes={};
+    records.forEach(r=>{if(r.fecha){const m=r.fecha.substring(0,7);byMes[m]=(byMes[m]||0)+(r.monto_total||0);}});
+    const monthly=Object.keys(byMes).sort().slice(-6).map(m=>({m,v:byMes[m]}));
+
+    const byCat={};
+    records.forEach(r=>{const c=r.categoria||"Otro";byCat[c]=(byCat[c]||0)+(r.monto_total||0);});
+    const catTot=Object.values(byCat).reduce((s,v)=>s+v,0)||1;
+    const cats=Object.entries(byCat).sort((a,b)=>b[1]-a[1]).slice(0,6).map(([k,v],i)=>({name:k,pct:v/catTot*100,color:COLORS[i%COLORS.length]}));
+
+    return {totalUYU,totalIVA,docsMonth,mes,donut,topCom,monthly,cats};
+  },[records]);
+
+  if (!m) return null;
+  const mesLabel=new Date(m.mes+"-15").toLocaleString("es-UY",{month:"long",year:"numeric"});
+
+  return (
+    <div className="space-y-3 fade-in">
+      {/* KPIs */}
+      <div className="grid grid-cols-2 gap-3">
+        <KpiCard icon="📄" label="Total documentos"  value={records.length}       sub={`${m.docsMonth} este mes`} accent="blue"/>
+        <KpiCard icon="💰" label="Total acumulado"   value={fmtM(m.totalUYU)}     sub="en pesos uruguayos"       accent="green"/>
+        <KpiCard icon="🏦" label="IVA pagado"        value={fmtM(m.totalIVA)}     sub="total acumulado"          accent="purple"/>
+        <KpiCard icon="📅" label="Docs este mes"     value={m.docsMonth}          sub={mesLabel}                 accent="amber"/>
+      </div>
+
+      {/* Donut + Top comercios */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <p className="text-xs text-slate-400 font-semibold mb-3">Distribución por tipo</p>
+          <div className="flex items-center gap-4">
+            <DonutChart data={m.donut} size={100}/>
+            <div className="space-y-1.5 flex-1 min-w-0">
+              {m.donut.map((d,i)=>(
+                <div key={i} className="flex items-center gap-1.5">
+                  <div className="w-2 h-2 rounded-full shrink-0" style={{background:d.color}}/>
+                  <span className="text-[11px] text-slate-400 truncate flex-1">{d.label}</span>
+                  <span className="text-[11px] text-slate-200 font-semibold">{d.value}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <p className="text-xs text-slate-400 font-semibold mb-3">Top 5 comercios</p>
+          {m.topCom.length ? <HBars data={m.topCom}/> : <p className="text-xs text-slate-600">Sin datos</p>}
+        </div>
+      </div>
+
+      {/* Tendencia mensual */}
+      {m.monthly.length>1 && (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <p className="text-xs text-slate-400 font-semibold mb-3">Gasto mensual — últimos {m.monthly.length} meses</p>
+          <MonthBars data={m.monthly}/>
+        </div>
+      )}
+
+      {/* Categorías */}
+      {m.cats.length>0 && (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <p className="text-xs text-slate-400 font-semibold mb-3">Por categoría</p>
+          <div className="space-y-2">
+            {m.cats.map((c,i)=>(
+              <div key={i}>
+                <div className="flex items-center justify-between mb-0.5">
+                  <span className="text-xs text-slate-400 truncate flex-1">{c.name}</span>
+                  <span className="text-xs text-slate-300 font-semibold ml-2">{c.pct.toFixed(1)}%</span>
+                </div>
+                <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                  <div className="h-full rounded-full transition-all duration-500" style={{width:`${c.pct}%`,background:c.color}}/>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ── Modal API Key ── */
+function ApiKeyModal({current, onSave, onClose}) {
+  const [val,setVal]=useState(current);
+  return (
+    <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl p-6 w-full max-w-md shadow-2xl">
+        <div className="flex items-center gap-2 mb-2">
+          <div className="w-8 h-8 bg-orange-500/20 rounded-lg flex items-center justify-center">🔑</div>
+          <h2 className="font-bold text-lg text-white">API Key de Groq</h2>
+        </div>
+        <p className="text-sm text-slate-400 mb-4">
+          Clave gratuita en{" "}
+          <a href="https://console.groq.com" target="_blank" rel="noreferrer" className="text-blue-400 hover:underline">console.groq.com</a>.
+          Se guarda solo en este navegador.
+        </p>
+        <div className="bg-amber-900/20 border border-amber-700/30 rounded-lg p-3 mb-4 text-xs text-amber-300">
+          ⚠ No usar en equipos compartidos — la key queda guardada localmente.
+        </div>
+        <input type="password" value={val} onChange={e=>setVal(e.target.value)}
+          onKeyDown={e=>e.key==="Enter"&&onSave(val)}
+          placeholder="gsk_..." autoFocus
+          className="w-full bg-slate-800 border border-slate-700 focus:border-blue-500 rounded-lg px-3 py-2.5 text-sm font-mono text-white placeholder-slate-600 outline-none mb-3 transition-colors"/>
+        <div className="flex gap-2">
+          <button onClick={()=>onSave(val)} className="flex-1 bg-blue-600 hover:bg-blue-500 text-white font-semibold py-2 rounded-lg text-sm transition-colors">Guardar</button>
+          <button onClick={onClose} className="px-4 py-2 text-slate-400 hover:text-white border border-slate-700 hover:border-slate-500 rounded-lg text-sm transition-colors">Cancelar</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── App ── */
+function App() {
+  const [records,    setRecords]    = useState(loadDB);
+  const [apiKey,     setApiKey]     = useState(loadKey);
+  const [showModal,  setShowModal]  = useState(false);
+  const [showClear,  setShowClear]  = useState(false);
+  const [dragOver,   setDragOver]   = useState(false);
+  const [status,     setStatus]     = useState(STATUS.IDLE);
+  const [preview,    setPreview]    = useState(null);
+  const [lastResult, setLastResult] = useState(null);
+  const [filterTipo, setFilterTipo] = useState("Todos");
+  const [search,     setSearch]     = useState("");
+  const [sortBy,     setSortBy]     = useState("fecha_desc");
+  const [errorMsg,   setErrorMsg]   = useState("");
+  const fileRef = useRef();
+
+  useEffect(()=>{ if(!apiKey) setShowModal(true); },[]);
+
+  const handleSaveKey = k => { saveKey(k); setApiKey(k); setShowModal(false); if(k) setErrorMsg(""); };
+
+  const processImage = useCallback(async file => {
+    if (!apiKey)                         { setErrorMsg("Configura tu API Key primero."); setShowModal(true); return; }
+    if (!file.type.startsWith("image/")) { setErrorMsg("Solo se aceptan imágenes (JPG, PNG, WEBP)."); return; }
+
+    setStatus(STATUS.LOADING); setErrorMsg(""); setLastResult(null);
+
+    try {
+      const b64 = await resizeToJpeg(file);
+      setPreview(`data:image/jpeg;base64,${b64}`);
+
+      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method:"POST",
+        headers:{"Content-Type":"application/json","Authorization":`Bearer ${apiKey}`},
+        body:JSON.stringify({
+          model:"meta-llama/llama-4-scout-17b-16e-instruct",
+          max_tokens:2000,
+          messages:[{role:"user",content:[
+            {type:"image_url",image_url:{url:`data:image/jpeg;base64,${b64}`}},
+            {type:"text",text:PROMPT}
+          ]}]
+        })
+      });
+
+      if (!res.ok) { const e=await res.json().catch(()=>({})); throw new Error(e.error?.message||`HTTP ${res.status}`); }
+      const data   = await res.json();
+      const raw    = data.choices[0].message.content.replace(/```json|```/g,"").trim();
+      const parsed = JSON.parse(raw);
+      const record = {id:Date.now(), _fn:file.name, ...parsed};
+      const updated= [record,...records];
+      setRecords(updated); saveDB(updated);
+      setLastResult(record); setStatus(STATUS.DONE);
+    } catch(err) {
+      setStatus(STATUS.ERROR);
+      setErrorMsg(err.message||"Error desconocido. Verifica tu API Key.");
+    }
+  },[records,apiKey]);
+
+  const onDrop     = useCallback(e=>{e.preventDefault();setDragOver(false);const f=e.dataTransfer.files[0];if(f)processImage(f);},[processImage]);
+  const onDragOver = e=>{e.preventDefault();setDragOver(true);};
+  const onDragLeave= ()=>setDragOver(false);
+
+  const deleteRecord = id => {
+    const u=records.filter(r=>r.id!==id); setRecords(u); saveDB(u);
+    if(lastResult?.id===id) setLastResult(null);
+  };
+  const clearAll = ()=>{ setRecords([]); saveDB([]); setLastResult(null); setPreview(null); setShowClear(false); };
+
+  const exportCSV = ()=>{
+    const cols=["tipo_documento","tipo_cfe","comercio","rut_emisor","numero_documento","fecha","monto_total","moneda","monto_iva","categoria","condicion_pago","confianza"];
+    const rows=records.map(r=>cols.map(c=>JSON.stringify(r[c]??'')).join(','));
+    const a=Object.assign(document.createElement("a"),{href:"data:text/csv;charset=utf-8,"+encodeURIComponent([cols.join(','),...rows].join('\n')),download:`docscanner_${new Date().toISOString().slice(0,10)}.csv`});
+    a.click();
+  };
+  const exportJSON = ()=>{
+    const a=Object.assign(document.createElement("a"),{href:"data:application/json;charset=utf-8,"+encodeURIComponent(JSON.stringify(records,null,2)),download:`docscanner_backup_${new Date().toISOString().slice(0,10)}.json`});
+    a.click();
+  };
+
+  const tipos = ["Todos",...Object.keys(TIPOS)];
+  const filtered = useMemo(()=>{
+    let r=[...records];
+    if(filterTipo!=="Todos") r=r.filter(x=>x.tipo_documento===filterTipo);
+    if(search.trim()){
+      const q=search.toLowerCase();
+      r=r.filter(x=>(x.comercio||"").toLowerCase().includes(q)||(x.numero_documento||"").includes(q)||(x.rut_emisor||"").includes(q)||(x.categoria||"").toLowerCase().includes(q));
+    }
+    if(sortBy==="fecha_desc")  r.sort((a,b)=>(b.fecha||"").localeCompare(a.fecha||""));
+    if(sortBy==="fecha_asc")   r.sort((a,b)=>(a.fecha||"").localeCompare(b.fecha||""));
+    if(sortBy==="monto_desc")  r.sort((a,b)=>(b.monto_total||0)-(a.monto_total||0));
+    if(sortBy==="tipo")        r.sort((a,b)=>(a.tipo_documento||"").localeCompare(b.tipo_documento||""));
+    return r;
+  },[records,filterTipo,search,sortBy]);
+
+  return (
+    <div className="min-h-screen bg-slate-950 flex flex-col" style={{height:"100vh",overflow:"hidden"}}>
+      {showModal  && <ApiKeyModal current={apiKey} onSave={handleSaveKey} onClose={()=>setShowModal(false)}/>}
+
+      {showClear && (
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl p-6 max-w-sm w-full shadow-2xl">
+            <h3 className="font-bold text-white mb-1">¿Eliminar todo?</h3>
+            <p className="text-sm text-slate-400 mb-4">Se borrarán {records.length} registros. Esta acción es irreversible.</p>
+            <div className="flex gap-2">
+              <button onClick={clearAll} className="flex-1 bg-red-600 hover:bg-red-500 text-white py-2 rounded-lg text-sm font-semibold transition-colors">Eliminar todo</button>
+              <button onClick={()=>setShowClear(false)} className="flex-1 border border-slate-700 text-slate-400 hover:text-white py-2 rounded-lg text-sm transition-colors">Cancelar</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Header */}
+      <header className="border-b border-slate-800 px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-2.5">
+          <div className="w-7 h-7 bg-blue-600 rounded-lg flex items-center justify-center text-sm shrink-0">🧾</div>
+          <div className="hidden sm:block">
+            <h1 className="font-bold text-sm text-white leading-tight">DOCSCANNER_UY</h1>
+            <p className="text-[10px] text-slate-500">Sistema Fiscal CFE · Groq AI</p>
+          </div>
+          <h1 className="sm:hidden font-bold text-sm text-white">DOCSCANNER</h1>
+        </div>
+
+        <div className="flex-1 max-w-sm hidden md:block">
+          <input value={search} onChange={e=>setSearch(e.target.value)}
+            placeholder="Buscar comercio, RUT, número…"
+            className="w-full bg-slate-800/80 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white placeholder-slate-600 outline-none focus:border-blue-500 transition-colors"/>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {records.length>0 && <>
+            <button onClick={exportCSV} className="text-xs text-slate-400 hover:text-white border border-slate-700 hover:border-slate-500 px-2.5 py-1.5 rounded-lg transition-colors hidden sm:block">↓ CSV</button>
+            <button onClick={exportJSON} className="text-xs text-slate-400 hover:text-white border border-slate-700 hover:border-slate-500 px-2.5 py-1.5 rounded-lg transition-colors hidden sm:block">↓ JSON</button>
+            <button onClick={()=>setShowClear(true)} className="text-xs text-red-700 hover:text-red-400 border border-red-900/40 hover:border-red-700/50 px-2.5 py-1.5 rounded-lg transition-colors hidden sm:block">🗑</button>
+          </>}
+          <button onClick={()=>setShowModal(true)}
+            className={`text-xs px-2.5 py-1.5 rounded-lg border transition-colors ${apiKey?"border-emerald-700/60 text-emerald-400":"border-amber-600/60 text-amber-400 animate-pulse"}`}>
+            {apiKey?"🔑 ✓":"⚠ Key"}
+          </button>
+        </div>
+      </header>
+
+      {/* Layout 2 columnas */}
+      <div className="flex flex-1 overflow-hidden">
+
+        {/* Panel izquierdo */}
+        <aside className="w-80 xl:w-96 shrink-0 border-r border-slate-800 flex flex-col overflow-y-auto p-3 gap-3 hidden md:flex">
+          {/* Drop zone */}
+          <div onDrop={onDrop} onDragOver={onDragOver} onDragLeave={onDragLeave}
+            onClick={()=>status!==STATUS.LOADING&&fileRef.current.click()}
+            className={`border-2 border-dashed rounded-2xl p-7 text-center transition-all duration-200 select-none shrink-0 ${
+              status===STATUS.LOADING ? "border-blue-700 bg-blue-950/20 cursor-wait" :
+              dragOver ? "border-blue-500 bg-blue-500/10 cursor-copy" :
+              "border-slate-700 bg-slate-900/40 hover:border-slate-500 hover:bg-slate-900 cursor-pointer"
+            }`}>
+            {status===STATUS.LOADING ? (
+              <div className="flex flex-col items-center gap-2">
+                <svg className="w-7 h-7 text-blue-400 animate-spin" fill="none" viewBox="0 0 24 24">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3"/>
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"/>
+                </svg>
+                <p className="text-blue-300 font-medium text-sm">Analizando con Groq AI…</p>
+                <p className="text-slate-500 text-xs">Extrayendo datos fiscales</p>
+              </div>
+            ) : (
+              <>
+                <p className="text-3xl mb-2">{dragOver?"📂":"📤"}</p>
+                <p className="font-semibold text-slate-200 text-sm mb-1">{dragOver?"Suelta aquí":"Arrastra tu documento"}</p>
+                <p className="text-slate-500 text-xs">JPG · PNG · WEBP · o haz clic</p>
+                {status===STATUS.DONE && <p className="mt-2 text-emerald-400 text-xs">✓ Procesado — sube otro</p>}
+              </>
+            )}
+          </div>
+          <input ref={fileRef} type="file" accept="image/*" className="hidden"
+            onChange={e=>{if(e.target.files[0]){processImage(e.target.files[0]);e.target.value="";}}}/>
+
+          {/* Error */}
+          {errorMsg && (
+            <div className="flex items-start gap-2 bg-red-950/40 border border-red-800/50 rounded-xl p-3 shrink-0">
+              <span className="text-red-400 text-sm shrink-0">⚠</span>
+              <div className="flex-1 min-w-0">
+                <p className="text-red-300 text-xs font-medium">Error</p>
+                <p className="text-red-400/70 text-xs break-words">{errorMsg}</p>
+              </div>
+              <button onClick={()=>setErrorMsg("")} className="text-red-700 hover:text-red-400 text-xs shrink-0">✕</button>
+            </div>
+          )}
+
+          {/* Último resultado */}
+          {preview && lastResult && (
+            <div className="bg-slate-900 border border-emerald-800/40 rounded-xl overflow-hidden shrink-0 fade-in">
+              <div className="px-3 py-2 border-b border-slate-800 flex items-center gap-2">
+                <span className="w-1.5 h-1.5 bg-emerald-400 rounded-full animate-pulse"></span>
+                <span className="text-xs text-slate-300 font-medium">Último procesado</span>
+              </div>
+              <div className="flex gap-3 p-3">
+                <img src={preview} alt="preview" className="w-16 h-16 object-contain rounded-lg bg-slate-950 shrink-0"/>
+                <div className="flex-1 min-w-0">
+                  <RecordCard rec={lastResult} onDelete={deleteRecord}/>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {records.length===0 && status!==STATUS.LOADING && !errorMsg && (
+            <div className="text-center py-8 text-slate-600 fade-in">
+              <p className="text-3xl mb-2">🗂️</p>
+              <p className="font-medium text-sm mb-1">Sin documentos aún</p>
+              <p className="text-xs">Sube tu primera factura para comenzar</p>
+            </div>
+          )}
+        </aside>
+
+        {/* Panel derecho */}
+        <main className="flex-1 overflow-y-auto p-3 md:p-4 space-y-4">
+
+          {/* Upload mobile */}
+          <div className="md:hidden">
+            <div onDrop={onDrop} onDragOver={onDragOver} onDragLeave={onDragLeave}
+              onClick={()=>status!==STATUS.LOADING&&fileRef.current.click()}
+              className={`border-2 border-dashed rounded-2xl p-6 text-center transition-all cursor-pointer select-none ${
+                status===STATUS.LOADING?"border-blue-700 bg-blue-950/20 cursor-wait":
+                dragOver?"border-blue-500 bg-blue-500/10":
+                "border-slate-700 bg-slate-900/40 hover:border-slate-500"
+              }`}>
+              {status===STATUS.LOADING ? <p className="text-blue-300 text-sm">Analizando…</p> : (
+                <>
+                  <p className="text-2xl mb-1">📤</p>
+                  <p className="text-sm text-slate-300">Toca para subir documento</p>
+                  {status===STATUS.DONE && <p className="text-emerald-400 text-xs mt-1">✓ Procesado</p>}
+                </>
+              )}
+            </div>
+            {errorMsg && <div className="mt-2 text-xs text-red-400 bg-red-950/30 border border-red-800/40 rounded-lg p-2">{errorMsg}</div>}
+            <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={e=>{if(e.target.files[0]){processImage(e.target.files[0]);e.target.value="";}}}/>
+          </div>
+
+          {/* Search mobile */}
+          <div className="md:hidden">
+            <input value={search} onChange={e=>setSearch(e.target.value)}
+              placeholder="Buscar comercio, RUT, número…"
+              className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-600 outline-none focus:border-blue-500 transition-colors"/>
+          </div>
+
+          {/* Dashboard */}
+          {records.length>0 && <Dashboard records={records}/>}
+
+          {/* Historial */}
+          {records.length>0 && (
+            <section>
+              <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
+                <h2 className="font-semibold text-slate-200 text-sm">
+                  Historial <span className="text-slate-500 font-normal">({filtered.length})</span>
+                </h2>
+                <select value={sortBy} onChange={e=>setSortBy(e.target.value)}
+                  className="text-xs bg-slate-800 border border-slate-700 text-slate-300 rounded-lg px-2 py-1.5 outline-none">
+                  <option value="fecha_desc">Más reciente</option>
+                  <option value="fecha_asc">Más antiguo</option>
+                  <option value="monto_desc">Mayor monto</option>
+                  <option value="tipo">Por tipo</option>
+                </select>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 mb-3">
+                {tipos.map(t=>(
+                  <button key={t} onClick={()=>setFilterTipo(t)}
+                    className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${
+                      filterTipo===t?"bg-blue-600 border-blue-600 text-white":"border-slate-700 text-slate-400 hover:border-slate-500 hover:text-white"
+                    }`}>
+                    {t==="Todos"?"Todos":`${TIPOS[t]?.icon||""} ${t}`}
+                  </button>
+                ))}
+              </div>
+
+              {filtered.length===0
+                ? <p className="text-center text-slate-600 py-8 text-sm">Sin resultados para "{search||filterTipo}"</p>
+                : <div className="space-y-2 fade-in">{filtered.map(r=><RecordCard key={r.id} rec={r} onDelete={deleteRecord}/>)}</div>
+              }
+            </section>
+          )}
+
+          {records.length===0 && status!==STATUS.LOADING && (
+            <div className="text-center py-16 text-slate-600 md:hidden fade-in">
+              <p className="text-4xl mb-3">🗂️</p>
+              <p className="font-medium">Sin documentos todavía</p>
+              <p className="text-sm mt-1">Sube tu primera factura para comenzar</p>
+            </div>
+          )}
+        </main>
+      </div>
+
+      <footer className="text-center py-2 text-[11px] text-slate-700 border-t border-slate-900 shrink-0">
+        DOCSCANNER_UY · CFE Uruguay DGI · llama-4-scout-17b (Groq) · Datos almacenados localmente
+      </footer>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
